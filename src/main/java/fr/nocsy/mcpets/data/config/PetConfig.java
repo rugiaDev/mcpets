@@ -187,6 +187,15 @@ public class PetConfig extends AbstractConfig {
         pet.setDistance(distance);
         pet.setSpawnRange(spawnRange);
         pet.setComingBackRange(comingbackRange);
+        // ★ 2026-05-16 per-pet DistanceTeleport override (optional).
+        // If the pet yml defines DistanceTeleport, use it. Otherwise leave null so the
+        // AI loop falls back to GlobalConfig.DistanceTeleport. Buff pets typically set
+        // this to a high value (e.g. 999) so they never get pulled to the owner.
+        if (getConfig().get("DistanceTeleport") != null) {
+            pet.setDistanceTeleport(getConfig().getInt("DistanceTeleport"));
+        } else {
+            pet.setDistanceTeleport(null);
+        }
         pet.setMountType(mountType);
         pet.setDefaultInventorySize(inventorySize);
         pet.setSignals(signals);
@@ -199,8 +208,14 @@ public class PetConfig extends AbstractConfig {
         final ItemStack icon = legacyItemRead(pet.getIcon(), true, pet.toString(), "§cIcon (not set)", "Icon");
         pet.setIcon(icon);
 
-        final ItemStack signalStickItem = legacyItemRead(pet.getSignalStick(), false, Items.buildSignalStickTag(pet), "§cSignal stick (not set)", "Signals.Item");
-        pet.setSignalStick(signalStickItem);
+        // ★ 2026-05-10 Signals.Values 비어있으면 signalStick 도 null — 시그널 능력 없는 펫은 메뉴에 버튼 노출 X.
+        // legacyItemRead 는 path 미정의 시에도 default ItemStack 을 생성하므로, signals 체크를 먼저 해야 함.
+        if (signals != null && !signals.isEmpty()) {
+            final ItemStack signalStickItem = legacyItemRead(pet.getSignalStick(), false, Items.buildSignalStickTag(pet), "§cSignal stick (not set)", "Signals.Item");
+            pet.setSignalStick(signalStickItem);
+        } else {
+            pet.setSignalStick(null);
+        }
 
         reloadSkins();
         reloadLevels();

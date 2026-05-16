@@ -126,6 +126,48 @@ public class Pet {
     @Setter
     private int comingBackRange;
 
+    // ★ 2026-05-16 per-pet override for DistanceTeleport (null = fallback to GlobalConfig).
+    // 별도 yml 필드 (DistanceTeleport) 로 펫별 override 가능 — 나중에 필요한 펫만 큰 값으로
+    // 잡아서 강제 teleport 차단할 때 사용.
+    @Getter
+    @Setter
+    private Integer distanceTeleport;
+
+    /**
+     * Effective DistanceTeleport: per-pet value if set, otherwise the global default.
+     */
+    public int getEffectiveDistanceTeleport() {
+        return distanceTeleport != null
+                ? distanceTeleport
+                : GlobalConfig.getInstance().getDistanceTeleport();
+    }
+
+    /**
+     * ★ 2026-05-16 펫이 "정지 상태" 인지 다층 검사 — 정지면 강제 teleport skip.
+     * 3가지 신호 중 어느 하나라도 잡으면 stationary 로 판정 (false-positive 보다는
+     * false-negative 가 안전: 평소 텔포가 가끔 안 일어나는 게 낫지, sit 시 텔포되는 것보단).
+     *
+     * 1) Mob.hasAI() == false  — vanilla setAI(false), LunaPet sit metadata 가 적용.
+     * 2) MOVEMENT_SPEED.baseValue ≤ 0  — MythicMobs setspeed{speed=0;type=walking}
+     *    호출은 결국 attribute.setBaseValue(0). (mob 정의에 MovementSpeed: 0 인 자석펫 등도 해당)
+     * 3) MOVEMENT_SPEED.getValue() ≤ 0  — base + modifier 합산.
+     */
+    private boolean isPetStationary() {
+        if (activeMob == null || activeMob.getEntity() == null) return false;
+        final org.bukkit.entity.Entity bukkit = activeMob.getEntity().getBukkitEntity();
+        if (!(bukkit instanceof org.bukkit.entity.LivingEntity le)) return false;
+        // (1) vanilla AI flag
+        if (le instanceof org.bukkit.entity.Mob mob && !mob.hasAI()) return true;
+        // (2)(3) movement_speed attribute
+        final org.bukkit.attribute.Attribute speedAttr =
+                org.bukkit.Registry.ATTRIBUTE.get(org.bukkit.NamespacedKey.minecraft("movement_speed"));
+        if (speedAttr == null) return false;
+        final org.bukkit.attribute.AttributeInstance inst = le.getAttribute(speedAttr);
+        if (inst == null) return false;
+        return inst.getBaseValue() <= 0.0001 || inst.getValue() <= 0.0001;
+    }
+
+
     @Setter
     @Getter
     private ItemStack icon;
@@ -1010,7 +1052,7 @@ public class Pet {
                     // If the pet is too close then it stops
                     PathFindingUtils.stop(activeMob.getEntity(), owner);
                 } else if (distance > getInstance().getDistance() &&
-                        (distance < GlobalConfig.getInstance().getDistanceTeleport() || tamingProgress < 1)) {
+                        (distance < getInstance().getEffectiveDistanceTeleport() || tamingProgress < 1)) {
                     // If the pet is too far but not far enough to be teleported, then it follows up the owner
                     // Except if the following is disabled
                     // * Note : if the taming is not completed then the pet can not be teleported to the owner
@@ -1018,10 +1060,11 @@ public class Pet {
                         return;
                     final AbstractLocation aloc = new AbstractLocation(activeMob.getEntity().getWorld(), petLocation.getX(), petLocation.getY(), petLocation.getZ());
                     PathFindingUtils.moveTo(activeMob.getEntity(), aloc);
-                } else if (distance > GlobalConfig.getInstance().getDistanceTeleport()
+                } else if (distance > getInstance().getEffectiveDistanceTeleport()
                         && !p.isFlying() && !p.isGliding()
                         && p.isOnGround()
-                        && teleportTick == 0) {
+                        && teleportTick == 0
+                        && !getInstance().isPetStationary()) {  // ★ 2026-05-16 sit (speed=0) 펫은 텔포 X
                     // If the pet is really too far, and that the owner is not flying
                     // And that we didn't teleport the pet a few ticks before
                     // Then we teleport the pet to the owner
@@ -1258,6 +1301,7 @@ public class Pet {
         pet.setDistance(distance);
         pet.setSpawnRange(spawnRange);
         pet.setComingBackRange(comingBackRange);
+        pet.setDistanceTeleport(distanceTeleport);  // ★ 2026-05-16 per-pet override (null = use global)
         pet.setDespawnSkill(despawnSkill);
         pet.setTamingProgressSkill(tamingProgressSkill);
         pet.setTamingOverSkill(tamingOverSkill);
