@@ -168,6 +168,7 @@ public class Pet {
     }
 
 
+
     @Setter
     @Getter
     private ItemStack icon;
@@ -1047,6 +1048,22 @@ public class Pet {
 
                 final double distance = Utils.distance(ownerLoc, petLoc);
 
+                // ★ 2026-05-17 vanilla wolf tame-follow-owner teleport 차단.
+                // NMS TamableAnimal tick 에서 owner 멀어지면 setPos(owner.pos) 호출 — 이건
+                // mob.aware=false (setAI(false)) 와 별개로 작동. 차단 조건은 vanilla
+                // Sittable.isSitting()==true. 매 tick (0.5초 주기) stationary 결과로 sync —
+                // sit 펫은 sitting=true, stand 펫은 sitting=false. cubee 는 disguise armor_stand
+                // 라 wolf sitting state 의 시각 효과 X (mob 본체 sitting 만 적용됨).
+                try {
+                    final org.bukkit.entity.Entity bukkitPetEnt = activeMob.getEntity().getBukkitEntity();
+                    if (bukkitPetEnt instanceof org.bukkit.entity.Sittable s) {
+                        final boolean wantSit = getInstance().isPetStationary();
+                        if (s.isSitting() != wantSit) {
+                            s.setSitting(wantSit);
+                        }
+                    }
+                } catch (final Throwable ignored) {}
+
                 // Following AI System
                 if (distance < getInstance().getComingBackRange()) {
                     // If the pet is too close then it stops
@@ -1058,6 +1075,11 @@ public class Pet {
                     // * Note : if the taming is not completed then the pet can not be teleported to the owner
                     if (!followOwner)
                         return;
+                    // ★ 2026-05-17 sit (speed=0 / hasAI=false) 펫은 PathFindingUtils.moveTo 도
+                    // skip — navigateToLocation 이 NMS Navigation.moveTo 직접 호출이라 setAI(false)
+                    // 와 별개로 path 가 짜이면 mob navigation tick 일부 작동. swag_pillager 같은
+                    // 일부 cubee 가 sit 후에도 owner 따라오는 원인.
+                    if (getInstance().isPetStationary()) return;
                     final AbstractLocation aloc = new AbstractLocation(activeMob.getEntity().getWorld(), petLocation.getX(), petLocation.getY(), petLocation.getZ());
                     PathFindingUtils.moveTo(activeMob.getEntity(), aloc);
                 } else if (distance > getInstance().getEffectiveDistanceTeleport()

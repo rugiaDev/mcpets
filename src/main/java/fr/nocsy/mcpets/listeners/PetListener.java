@@ -13,6 +13,7 @@ import fr.nocsy.mcpets.data.inventories.PetInventory;
 import fr.nocsy.mcpets.data.inventories.MountInteractionMenu;
 import fr.nocsy.mcpets.data.inventories.PetInteractionMenu;
 import fr.nocsy.mcpets.data.livingpets.PetFood;
+import fr.nocsy.mcpets.data.livingpets.PetStats;
 import fr.nocsy.mcpets.data.sql.Databases;
 import fr.nocsy.mcpets.data.sql.PlayerData;
 import fr.nocsy.mcpets.events.EntityMountPetEvent;
@@ -46,7 +47,7 @@ public class PetListener implements Listener {
 
     private final HashMap<UUID, String> reconnectionPets = new HashMap<>();
 
-    @EventHandler
+    @EventHandler(ignoreCancelled = true)
     public void interact(PlayerInteractEntityEvent e) {
         if (!GlobalConfig.getInstance().isRightClickToOpen())
             return;
@@ -105,7 +106,7 @@ public class PetListener implements Listener {
         }
     }
 
-    @EventHandler
+    @EventHandler(ignoreCancelled = true)
     public void interact(EntityDamageByEntityEvent e) {
         if (!GlobalConfig.getInstance().isLeftClickToOpen())
             return;
@@ -187,11 +188,24 @@ public class PetListener implements Listener {
             pd.setLastActivePet("");
             pd.save();
         }
-        // Clean up player caches from memory to prevent memory leak
+        // Clean up player caches from memory to prevent memory leak.
+        // Safe to drop PetStats here: DatabaseRefreshListener.saveDB(PlayerQuitEvent)
+        // already ran at NORMAL priority (NORMAL < HIGHEST in Bukkit ordering),
+        // so PetStats were serialized to MySQL before this point.
         PlayerData.remove(p.getUniqueId());
         PetInventory.removePlayer(p.getUniqueId());
+        PetStats.remove(p.getUniqueId());
     }
 
+
+    // Live-switch restoration: how long to wait for source's commits to propagate
+    // before giving up. The active-pet record is written at HIGHEST priority on the
+    // source — i.e. AFTER the NORMAL-priority savePlayerData. JDBC executes those
+    // writes sequentially on the same connection, so visibility of the active-pet
+    // record on this destination implies the player_data save is also visible.
+    // We poll for it as the synchronization signal.
+    private static final int LIVE_SWITCH_MAX_RETRIES = 8;          // 8 * 250ms = 2s extra grace
+    private static final long LIVE_SWITCH_RETRY_TICKS = 5L;        // 250ms per retry
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void reconnectionPlayer(PlayerJoinEvent e) {
@@ -214,28 +228,28 @@ public class PetListener implements Listener {
                 VelocitySyncManager.clearSwitchingPlayer(uuid);
                 reconnectionPets.remove(uuid); // discard — DB owns the state
 
-                Databases.ActivePetRecord record = Databases.loadActivePet(uuid);
-                if (record != null) {
-                    // The DB record is the authoritative last-known pet state.
-                    // Always restore it regardless of how long ago it was written —
-                    // the SwitchWindow staleness check belongs only in isPlayerSwitching()
-                    // (proxy-message timing), not here.
-
-                    // Only clear the record on a live switch (one-time consumption).
-                    // For reconnect/restart recovery, leave it intact — the quit handler
-                    // will overwrite or clear it at the player's next disconnect.
-                    if (isLiveSwitch) {
-                        Databases.clearActivePet(uuid);
+                if (isLiveSwitch) {
+                    // Live cross-server switch: source's quit handlers may not have
+                    // committed yet (Velocity often connects destination BEFORE
+                    // disconnecting source). If we spawn now with stale/missing
+                    // PetStats, Pet.setPetStats() will fabricate level-0 defaults
+                    // and the next auto-save here will overwrite source's real data.
+                    // Wait for the active-pet record to become visible — that's the
+                    // commit-completion signal — then force-reload and spawn.
+                    awaitFreshDataAndRestore(p, uuid, 0);
+                } else {
+                    // Reconnect / restart recovery — gated on SpawnPetAfterServerRestart
+                    // (★ 2026-05-08): non-live-switch (server restart, normal reconnect)
+                    // 시 자동 복원할지 운영자 선택. live-switch (Velocity 채널 이동) 는 위 분기
+                    // 에서 항상 작동.
+                    if (!GlobalConfig.getInstance().isSpawnPetAfterServerRestart()) {
+                        // 정책: 재시작/재연결 시 자동 복원 안 함. 사용자가 직접 호출권 사용해 재소환.
+                        // 잔존하는 mcpets_active_pet 레코드는 다음 quit 때 saveActivePet/clearActivePet 가 갱신.
+                        return;
                     }
-                    for (String petId : record.getPetIds()) {
-                        Pet template = Pet.getFromId(petId);
-                        if (template == null) continue;
-                        Pet velocityPet = template.copy();
-                        velocityPet.setCheckPermission(false);
-                        velocityPet.setOwner(uuid);
-                        Bukkit.getScheduler().runTaskLater(MCPets.getInstance(), () -> {
-                            if (p.isOnline()) velocityPet.spawn(p.getLocation(), true);
-                        }, 2L);
+                    Databases.ActivePetRecord record = Databases.loadActivePet(uuid);
+                    if (record != null) {
+                        spawnFromRecord(p, uuid, record, false);
                     }
                 }
                 // No DB record = player had no active pet when they left — don't spawn.
@@ -270,6 +284,81 @@ public class PetListener implements Listener {
                 }
             }
         }, 20L);
+    }
+
+    /**
+     * Async-poll the destination MySQL for the active-pet record. Returns once we see
+     * the record (= source committed both its writes), or after MAX_RETRIES attempts.
+     * On success, hops to the main thread, force-reloads player_data so PetStats are
+     * populated from fresh source state, then spawns the pet(s). On exhaustion we
+     * still force-reload so any subsequent manual /pet summon picks up source's data
+     * once the lag clears.
+     */
+    private void awaitFreshDataAndRestore(Player p, UUID uuid, int attempt) {
+        Runnable check = () -> {
+            if (!p.isOnline()) return;
+            Databases.ActivePetRecord record = Databases.loadActivePet(uuid);
+            if (record == null) {
+                if (attempt + 1 < LIVE_SWITCH_MAX_RETRIES) {
+                    awaitFreshDataAndRestore(p, uuid, attempt + 1);
+                } else {
+                    // Gave up: either source had no active pet (player despawned
+                    // before switching) or commits never propagated. Force-reload
+                    // anyway so a manual summon won't fabricate level-0 defaults
+                    // off of stale memory state.
+                    Bukkit.getScheduler().runTask(MCPets.getInstance(), () -> {
+                        if (p.isOnline()) Databases.loadData(uuid);
+                    });
+                }
+                return;
+            }
+            // Record visible => source's NORMAL savePlayerData also visible (HIGHEST
+            // saveActivePet committed after it on the same JDBC sequence).
+            Bukkit.getScheduler().runTask(MCPets.getInstance(), () -> {
+                if (!p.isOnline()) return;
+                Databases.loadData(uuid);  // pull fresh stats before spawn
+                spawnFromRecord(p, uuid, record, true);
+            });
+        };
+        if (attempt == 0) {
+            Bukkit.getScheduler().runTaskAsynchronously(MCPets.getInstance(), check);
+        } else {
+            Bukkit.getScheduler().runTaskLaterAsynchronously(MCPets.getInstance(), check, LIVE_SWITCH_RETRY_TICKS);
+        }
+    }
+
+    private void spawnFromRecord(Player p, UUID uuid, Databases.ActivePetRecord record, boolean isLiveSwitch) {
+        // Only clear the record on a live switch (one-time consumption).
+        // For reconnect/restart recovery, leave it intact — the quit handler
+        // will overwrite or clear it at the player's next disconnect.
+        if (isLiveSwitch) {
+            Databases.clearActivePet(uuid);
+        }
+        for (String petId : record.getPetIds()) {
+            Pet template = Pet.getFromId(petId);
+            if (template == null) continue;
+            // Guard against the level-0 default-stats trap: an active-pet record
+            // exists, so this player HAS owned this pet — if PetStats are missing
+            // here, the player_data row is incomplete (crash before save, lag,
+            // corruption). Letting Pet.setPetStats() fabricate level-1 defaults
+            // would let the next auto-save overwrite the real data. Skip the
+            // auto-spawn; the player can re-summon once data is consistent, or an
+            // operator can restore. Cosmetic pets (no petLevels) are exempt — they
+            // have no stats to corrupt.
+            if (PetStats.get(petId, uuid) == null
+                    && template.getPetLevels() != null && !template.getPetLevels().isEmpty()) {
+                MCPets.getLog().warning("[MCPets] Skipping auto-spawn of pet '" + petId
+                        + "' for " + p.getName() + " — stats not loaded (would fabricate level-0 defaults). "
+                        + "isLiveSwitch=" + isLiveSwitch);
+                continue;
+            }
+            Pet velocityPet = template.copy();
+            velocityPet.setCheckPermission(false);
+            velocityPet.setOwner(uuid);
+            Bukkit.getScheduler().runTaskLater(MCPets.getInstance(), () -> {
+                if (p.isOnline()) velocityPet.spawn(p.getLocation(), true);
+            }, 2L);
+        }
     }
 
     @EventHandler
@@ -355,7 +444,19 @@ public class PetListener implements Listener {
             Pet pet = Pet.getFromEntity(e.getEntity());
             if (pet != null) {
                 if (!pet.isRemoved()) {
+                    // ★ 2026-05-17 LunaPet sit 펫은 owner 위치 자동 respawn 차단.
+                    // 청크 unload 등으로 entity 사라질 때 owner 위치에 새로 spawn 하면
+                    // sit "그 자리 머무름" 정책 위배. metadata 키만 검사 — LunaPet 의존 X.
+                    boolean isLunaPetSitting = false;
+                    try {
+                        isLunaPetSitting = e.getEntity() != null
+                                && e.getEntity().hasMetadata("lunapet_sitting");
+                    } catch (Throwable ignored) {}
+
                     pet.despawn(PetDespawnReason.MYTHICMOBS);
+
+                    if (isLunaPetSitting) return;   // owner 위치 텔포 skip
+
                     UUID ownerUUID = pet.getOwner();
                     if (ownerUUID != null) {
                         Player owner = Bukkit.getPlayer(pet.getOwner());
