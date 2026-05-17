@@ -18,6 +18,7 @@ import org.bukkit.entity.Player;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
 
 public class PetStats {
@@ -71,8 +72,25 @@ public class PetStats {
         this.currentHealth = currentHealth;
         this.currentLevel = currentLevel;
 
+        // ★ 2026-05-18 spawn 시 자동 마이그레이션 — DB 에 저장된 experience 가 yml LV5
+        // cap 초과 시 (cap 변경 후 첫 로드) clamp + currentLevel 재계산. setExperience 가
+        // 두 작업 모두 수행.
+        migrateExperienceToYmlCap();
+
         updateChangingData();
         launchRegenerationTimer();
+    }
+
+    /**
+     * ★ 2026-05-18 stored experience 가 yml LV5 cap 초과 시 clamp + currentLevel 재계산.
+     * spawn / addExperience / setExperience 모두에서 호출되는 공통 마이그레이션 entry point.
+     */
+    private void migrateExperienceToYmlCap() {
+        if (pet.getPetLevels() == null || pet.getPetLevels().isEmpty()) return;
+        double max = pet.getPetLevels().get(pet.getPetLevels().size() - 1).getExpThreshold();
+        if (this.experience > max) this.experience = max;
+        if (this.experience < 0) this.experience = 0;
+        recomputeCurrentLevel();
     }
 
     /**
@@ -261,9 +279,39 @@ public class PetStats {
     }
 
     /**
+     * Set experience to absolute value (clamped 0 .. max level threshold).
+     * Recalculates currentLevel based on new XP — supports both UP and DOWN sync.
+     * ★ LunaPet 추가 (2026-05-08) — admin XP set 명령 동기화용.
+     */
+    public void setExperience(double value) {
+        this.experience = value;
+        migrateExperienceToYmlCap();
+    }
+
+    /**
+     * ★ 2026-05-18 stored experience 로 currentLevel 재계산 — yml Lv 임계 변경
+     * (reload 등) 시 stored currentLevel 강제 동기화. setExperience / addExperience
+     * 양쪽에서 공통 사용.
+     */
+    private void recomputeCurrentLevel() {
+        if (pet.getPetLevels() == null || pet.getPetLevels().isEmpty()) return;
+        PetLevel resolved = pet.getPetLevels().get(0);
+        for (PetLevel lv : pet.getPetLevels()) {
+            if (lv.getExpThreshold() <= this.experience) resolved = lv;
+            else break;
+        }
+        this.currentLevel = resolved;
+    }
+
+    /**
      * Add the given amount of experience to the pet
      */
     public boolean addExperience(double value) {
+        // ★ 2026-05-18 yml reload (Lv_5 ExperienceThreshold 변경 등) 후 stored experience
+        // 와 currentLevel 둘 다 stale 일 수 있음 (cap 초과 / 마지막 레벨 객체 stale 등).
+        // migrateExperienceToYmlCap 가 clamp + currentLevel 재계산 둘 다 수행 — 매 호출
+        // 시 자동 마이그레이션. (spawn 시점에도 PetStats 생성자에서 동일 호출)
+        migrateExperienceToYmlCap();
         // That's the case for which the pet has already reached the maximum level, so it doesn't need to exp anymore
         if (currentLevel.equals(pet.getPetLevels().get(pet.getPetLevels().size()-1)))
             return false;
@@ -369,7 +417,11 @@ public class PetStats {
      */
     public void save() {
         if (GlobalConfig.getInstance().isDatabaseSupport()) {
-            PlayerData.saveDB();
+            // Narrow to this owner only — saving all cached players here used to wipe
+            // records of players on other backend servers via TRUNCATE.
+            if (pet != null && pet.getOwner() != null) {
+                Databases.savePlayerData(pet.getOwner());
+            }
         }
         else {
             PlayerData pd = PlayerData.get(pet.getOwner());
@@ -394,7 +446,12 @@ public class PetStats {
 
     //------------ Static code -------------//
 
-    private static List<PetStats> petStatsList = new ArrayList<>();
+    // CopyOnWriteArrayList: the async auto-save thread (saveStats) iterates this
+    // list while the main thread can register/remove (login/logout/levelup).
+    // A plain ArrayList throws ConcurrentModificationException under that race
+    // and kills the auto-save task. Reads dominate (every save, every getter);
+    // writes are infrequent — perfect fit for COW.
+    private static List<PetStats> petStatsList = new CopyOnWriteArrayList<>();
 
     public static List<PetStats> getPetStats(UUID owner) {
         return petStatsList.stream()
@@ -433,7 +490,12 @@ public class PetStats {
      */
     public static void saveAll() {
         if (GlobalConfig.getInstance().isDatabaseSupport()) {
-            PlayerData.saveDB();
+            // Per-uuid save instead of bulk TRUNCATE+INSERT. Iterate cached players;
+            // any player not currently cached is owned by another backend server and
+            // their record must remain untouched.
+            for (UUID uuid : PlayerData.getRegisteredData().keySet()) {
+                Databases.savePlayerData(uuid);
+            }
         }
         else {
             petStatsList.forEach(PetStats::save);
