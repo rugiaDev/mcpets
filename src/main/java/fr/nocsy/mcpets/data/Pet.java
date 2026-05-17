@@ -1054,13 +1054,20 @@ public class Pet {
                 // Sittable.isSitting()==true. 매 tick (0.5초 주기) stationary 결과로 sync —
                 // sit 펫은 sitting=true, stand 펫은 sitting=false. cubee 는 disguise armor_stand
                 // 라 wolf sitting state 의 시각 효과 X (mob 본체 sitting 만 적용됨).
+                //
+                // ★ 2026-05-17 +setPersistent sync — sit 펫은 청크 unload 시도 entity 메모리
+                // 유지 (mob.yml Persistent: false 더라도 동적으로 true). stand 펫은 false
+                // 복원해 vanilla 동작 (멀리 가면 청크 unload 시 사라짐 등) 유지.
                 try {
                     final org.bukkit.entity.Entity bukkitPetEnt = activeMob.getEntity().getBukkitEntity();
+                    final boolean wantSit = getInstance().isPetStationary();
                     if (bukkitPetEnt instanceof org.bukkit.entity.Sittable s) {
-                        final boolean wantSit = getInstance().isPetStationary();
                         if (s.isSitting() != wantSit) {
                             s.setSitting(wantSit);
                         }
+                    }
+                    if (bukkitPetEnt != null && bukkitPetEnt.isPersistent() != wantSit) {
+                        bukkitPetEnt.setPersistent(wantSit);
                     }
                 } catch (final Throwable ignored) {}
 
