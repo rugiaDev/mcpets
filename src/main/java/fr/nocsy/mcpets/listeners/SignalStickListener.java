@@ -3,6 +3,7 @@ package fr.nocsy.mcpets.listeners;
 import fr.nocsy.mcpets.data.Items;
 import fr.nocsy.mcpets.data.Pet;
 import fr.nocsy.mcpets.data.PlayerSignal;
+import java.util.List;
 import fr.nocsy.mcpets.data.config.FormatArg;
 import fr.nocsy.mcpets.data.config.Language;
 import fr.nocsy.mcpets.utils.Utils;
@@ -36,7 +37,8 @@ public class SignalStickListener implements Listener {
             }
 
             final UUID owner = p.getUniqueId();
-            final Pet pet = Pet.fromOwner(owner);
+            // ★ stick 의 petId NBT 로 정확한 active pet 매칭 (여러 펫 소환 시 fromOwner 가 첫 펫만 반환하던 버그 수정)
+            final Pet pet = matchActivePetToStick(owner, stick);
             if (pet == null)
                 return;
 
@@ -45,7 +47,7 @@ public class SignalStickListener implements Listener {
             if (nextSignal == null)
                 return;
 
-            PlayerSignal.setSignal(owner, nextSignal);
+            PlayerSignal.setSignal(owner, pet, nextSignal);
             Utils.sendActionBar(p, Utils.hex(Language.SIGNAL_STICK_SIGNAL.getMessageFormatted(new FormatArg("%signal%", nextSignal.toLowerCase().replace("_", " ")))));
         }
     }
@@ -73,7 +75,8 @@ public class SignalStickListener implements Listener {
                 return false;
         }
 
-        final Pet pet = Pet.fromOwner(p.getUniqueId());
+        // ★ stick 의 petId NBT 로 정확한 active pet 매칭 (여러 펫 소환 시 fromOwner 가 첫 펫만 반환하던 버그 수정)
+        final Pet pet = matchActivePetToStick(p.getUniqueId(), stick);
         if (pet == null)
             return false;
         final String signal = PlayerSignal.getSignalTag(p.getUniqueId());
@@ -83,6 +86,23 @@ public class SignalStickListener implements Listener {
             return true;
         }
         return false;
+    }
+
+    /**
+     * stick 의 petId NBT 와 매칭되는 active pet 인스턴스 반환.
+     * 같은 owner 가 여러 펫을 소환했을 때, fromOwner() 가 첫 펫만 반환해
+     * 시그널이 잘못된 펫에 전달되던 버그 수정.
+     */
+    private static Pet matchActivePetToStick(final UUID owner, final ItemStack stick) {
+        final String stickPetId = Items.getPetTag(stick);
+        if (stickPetId == null)
+            return null;
+        final List<Pet> active = Pet.getActivePetsForOwner(owner);
+        for (final Pet p : active) {
+            if (stickPetId.equals(p.getId()))
+                return p;
+        }
+        return null;
     }
 
     /**
