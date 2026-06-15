@@ -215,28 +215,11 @@ public class Databases {
         if (!GlobalConfig.getInstance().isDatabaseSupport())
             return;
 
-        getMySQL().query("TRUNCATE " + table);
-
+        // NEVER TRUNCATE the shared table — that would wipe records of players currently
+        // connected to other backend servers in a Velocity/BungeeCord network.
+        // Save each cached player's data via savePlayerData (per-uuid DELETE+INSERT).
         for (UUID uuid : PlayerData.getRegisteredData().keySet()) {
-            synchronized (getLockForPlayer(uuid)) {
-                PlayerData pd = PlayerData.getRegisteredData().get(uuid);
-
-                String names = buildStringSerialized(pd.getMapOfRegisteredNames());
-                String inventories = buildStringSerialized(pd.getMapOfRegisteredInventories());
-                String lastActivePet = pd.getLastActivePet();
-                if (lastActivePet == null) lastActivePet = "";
-
-                StringBuilder data = new StringBuilder();
-
-                for (PetStats stats : PetStats.getPetStats(uuid)) {
-                    data.append(stats.serialize()).append(";;;");
-                }
-                if (data.length() > 0)
-                    data = new StringBuilder(data.substring(0, data.length() - 3));
-
-                getMySQL().preparedQuery("INSERT INTO " + table + " (uuid, names, inventories, data, lastActivePet) VALUES (?, ?, ?, ?, ?)",
-                        uuid.toString(), names, inventories, data.toString(), lastActivePet);
-            }
+            savePlayerData(uuid);
         }
     }
 

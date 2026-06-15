@@ -78,7 +78,12 @@ public class MySQLDB {
         lastValidationTime = now;
     }
 
-    public ResultSet query(String s) {
+    // synchronized: a single shared Connection is not thread-safe per JDBC spec.
+    // The auto-save scheduler runs async (PetStats.saveStats), and main-thread
+    // event handlers also drive queries — without serialization those collide
+    // and corrupt the connection state. Until a real pool (HikariCP) lands,
+    // serialize at the JVM level.
+    public synchronized ResultSet query(String s) {
         if (!GlobalConfig.getInstance().isDatabaseSupport())
             return null;
         try {
@@ -103,7 +108,7 @@ public class MySQLDB {
         return set;
     }
 
-    public ResultSet preparedQuery(String sql, Object... params) {
+    public synchronized ResultSet preparedQuery(String sql, Object... params) {
         if (!GlobalConfig.getInstance().isDatabaseSupport())
             return null;
         try {
@@ -134,13 +139,19 @@ public class MySQLDB {
         if (!GlobalConfig.getInstance().isDatabaseSupport())
             return;
 
+        final MySQLDB self = this;
         new BukkitRunnable() {
             @Override
             public void run() {
-                try {
-                    stat.close();
-                } catch (SQLException e) {
-                    MCPets.getInstance().getLogger().log(Level.SEVERE, "Failed to close SQL statement", e);
+                // Synchronize against the same monitor as query()/preparedQuery() so
+                // closing a Statement never races with another query reusing the
+                // shared Connection.
+                synchronized (self) {
+                    try {
+                        stat.close();
+                    } catch (SQLException e) {
+                        MCPets.getInstance().getLogger().log(Level.SEVERE, "Failed to close SQL statement", e);
+                    }
                 }
             }
         }.runTaskLater(MCPets.getInstance(), 5L);
