@@ -40,9 +40,21 @@ public class PetStats {
     // Handles the experience of the pet
     private double experience;
 
-    @Getter
-    // Handles the levels
+    // Handles the levels — Lombok @Getter 대신 직접 정의 (lazy migrate)
     private PetLevel currentLevel;
+
+    /**
+     * ★ 2026-05-18 Lazy migrate — getCurrentLevel 호출마다 stored experience 기반으로
+     * currentLevel 자동 재계산. yml LV 임계 변경 (mcpets reload 등) 시 active 펫의
+     * currentLevel 이 stale 상태로 남는 문제 해결.
+     *  - active 펫에 PetStats 인스턴스 그대로 → spawn 시점 migrate 안 호출 → stale
+     *  - lazy 호출이라 매 frame 호출돼도 O(5) per call, 부담 무시 수준
+     *  - 결과 변동 없으면 currentLevel 그대로 (idempotent)
+     */
+    public PetLevel getCurrentLevel() {
+        migrateExperienceToYmlCap();
+        return currentLevel;
+    }
 
     @Getter
     // How long before the pet can be respawned after being dead
