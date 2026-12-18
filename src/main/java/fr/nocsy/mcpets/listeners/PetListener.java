@@ -41,11 +41,20 @@ import org.bukkit.scheduler.BukkitRunnable;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class PetListener implements Listener {
 
     private final HashMap<UUID, String> reconnectionPets = new HashMap<>();
+
+    /**
+     * 들어올 때 마지막 소환 펫을 다시 불렀지만 막힌 사람 (12-18 사용자: 스폰 · 로비 채널은 펫 소환 금지).
+     * 다른 플러그인이 PetSpawnEvent 를 막으면 여기 들어가고, 나갈 때 마지막 소환 펫(lastActivePet)을 지우지 않는다
+     * → 소환할 수 있는 채널로 옮기면 그 채널에서 다시 소환된다.
+     */
+    private final Set<UUID> restoreBlocked = ConcurrentHashMap.newKeySet();
 
     @EventHandler(ignoreCancelled = true)
     public void interact(PlayerInteractEntityEvent e) {
@@ -183,7 +192,9 @@ public class PetListener implements Listener {
                 Databases.clearActivePet(uuid);
             }
         }
-        if (pets.isEmpty() && GlobalConfig.getInstance().isSpawnPetAfterServerRestart()) {
+        // 들어올 때 다시 부른 펫이 막혔던 사람(소환 금지 채널)은 마지막 소환 펫을 그대로 둔다 — 다음 채널에서 다시 소환 (12-18)
+        boolean keepLastActive = restoreBlocked.remove(uuid);
+        if (pets.isEmpty() && !keepLastActive && GlobalConfig.getInstance().isSpawnPetAfterServerRestart()) {
             PlayerData pd = PlayerData.get(uuid);
             pd.setLastActivePet("");
             pd.save();
@@ -268,7 +279,7 @@ public class PetListener implements Listener {
                 pet = pet.copy();
                 pet.setCheckPermission(false);
                 pet.setOwner(uuid);
-                pet.spawn(p.getLocation(), true);
+                if (pet.spawn(p.getLocation(), true) == Pet.BLOCKED) restoreBlocked.add(uuid);
                 reconnectionPets.remove(uuid);
             } else if (GlobalConfig.getInstance().isSpawnPetAfterServerRestart()) {
                 PlayerData pd = PlayerData.get(uuid);
@@ -279,7 +290,7 @@ public class PetListener implements Listener {
                         pet = pet.copy();
                         pet.setCheckPermission(false);
                         pet.setOwner(uuid);
-                        pet.spawn(p.getLocation(), true);
+                        if (pet.spawn(p.getLocation(), true) == Pet.BLOCKED) restoreBlocked.add(uuid);
                     }
                 }
             }
